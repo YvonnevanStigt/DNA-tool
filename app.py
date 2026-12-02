@@ -49,13 +49,7 @@ def laad_gebruikers():
         return gebruikers
 
     except Exception:
-        return {
-            "test@test.nl": {
-                "wachtwoord": "test123",
-                "verloopdatum": "2099-12-31",
-                "abonnement": "basis"
-            }
-        }
+        return {}
 
 
 def controleer_login():
@@ -1016,25 +1010,47 @@ def http_json_post(url, payload, timeout=90):
         return json.loads(response.read().decode("utf-8"))
 
 
-@st.cache_data(show_spinner=False, ttl=60 * 60 * 24 * 30)
+# GRCh37 reference intervals, 1-based inclusive. Source: Ensembl archive
+# (CFH, CFI, CFB, CD46) and NCBI Gene 718, GRCh37.p13 (C3).
+GRCH37_LOKAAL = {
+    "CFH": ("1", 196621008, 196716634),
+    "CFI": ("4", 110661852, 110723335),
+    "C3": ("19", 6677715, 6720661),
+    "CFB": ("6", 31895475, 31919825),
+    "CD46": ("1", 207925402, 207968858),
+}
+GRCH37_SERVERS = (ENSEMBL_GRCH37, "https://grch37-archive.rest.ensembl.org")
+
+
 def haal_genregio_grch37(gen):
     gen = clean_text(gen).upper()
-    url = (
-        f"{ENSEMBL_GRCH37}/lookup/symbol/homo_sapiens/"
-        + urllib.parse.quote(gen)
-        + "?content-type=application/json"
-    )
-    try:
-        d = http_json_get(url, 25)
-        return {
-            "gene": gen,
-            "chrom": normaliseer_chromosoom(d["seq_region_name"]),
-            "start": int(d["start"]),
-            "end": int(d["end"]),
-            "strand": int(d.get("strand", 0)),
-        }
-    except Exception:
-        return None
+    return _haal_genregio_grch37_cached(gen)
+
+
+@st.cache_data(show_spinner=False, ttl=60 * 60 * 24 * 30)
+def _haal_genregio_grch37_cached(gen):
+    # Exceptions are not cached; a temporary outage must not become a 30-day miss.
+    if gen in GRCH37_LOKAAL:
+        chrom, start, end = GRCH37_LOKAAL[gen]
+        return {"gene": gen, "chrom": chrom, "start": start, "end": end,
+                "strand": 0, "bron": "Lokale GRCh37-referentie"}
+    symbool = "CECR1" if gen == "ADA2" else gen
+    fouten = []
+    for server in GRCH37_SERVERS:
+        url = f"{server}/lookup/symbol/homo_sapiens/{urllib.parse.quote(symbool)}?content-type=application/json"
+        try:
+            d = http_json_get(url, 20)
+            if not str(d.get("assembly_name", "")).startswith("GRCh37") or d.get("object_type") != "Gene":
+                raise ValueError("Geen geldig GRCh37-genobject")
+            chrom = normaliseer_chromosoom(d["seq_region_name"])
+            start, end = int(d["start"]), int(d["end"])
+            if chrom not in {str(i) for i in range(1,23)} | {"X", "Y", "MT"} or not 1 <= start <= end:
+                raise ValueError("Ongeldige genregio")
+            return {"gene": gen, "chrom": chrom, "start": start, "end": end,
+                    "strand": int(d.get("strand", 0)), "bron": server}
+        except Exception as fout:
+            fouten.append(f"{server}: {type(fout).__name__}: {fout}")
+    raise RuntimeError("; ".join(fouten))
 
 
 @st.cache_data(show_spinner=False, ttl=60 * 60 * 24 * 30)
@@ -1046,8 +1062,8 @@ def haal_regulatory_features(chrom, start, end):
     )
     try:
         data = http_json_get(url, 30)
-    except Exception:
-        return []
+    except Exception as fout:
+        raise RuntimeError(f"Regulatoire annotatie niet beschikbaar voor {chrom}:{start}-{end}: {fout}") from fout
     features = []
     for x in data if isinstance(data, list) else []:
         try:
@@ -1091,12 +1107,32 @@ def genotype_en_gt_uit_vcf(delen):
     return genotype, gt, indices, allelen
 
 
+def controleer_vcf_header(uploaded_file):
+    geldig = False
+    try:
+        for line in iter_vcf_regels(uploaded_file):
+            if line.startswith("##reference=") or line.startswith("##contig="):
+                if re.search(r"GRCh38|hg38|NC_000001\.11", line, re.I):
+                    raise ValueError("Dit bestand lijkt GRCh38 te gebruiken; deze analyse vereist GRCh37/hg19.")
+            if line.startswith("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"):
+                geldig = True
+                break
+            if not line.startswith("#"):
+                break
+        if not geldig:
+            raise ValueError("Geen VCF-header met genotypekolom gevonden. Gebruik het originele VCF- of VCF.GZ-bestand, niet een TXT-export.")
+    finally:
+        uploaded_file.seek(0)
+
+
 def scan_genregios(uploaded_file, genen, flank=5000):
+    controleer_vcf_header(uploaded_file)
     gebieden, niet_gevonden = [], []
     for gen in genen:
-        g = haal_genregio_grch37(gen)
-        if not g:
-            niet_gevonden.append(gen)
+        try:
+            g = haal_genregio_grch37(gen)
+        except Exception as fout:
+            niet_gevonden.append(f"{gen} ({fout})")
             continue
         g = dict(g)
         g["scan_start"] = max(1, g["start"] - flank)
@@ -1164,9 +1200,11 @@ def vep_annotaties(kandidaten):
         )
         try:
             data = http_json_post(url, {"variants": variants}, 90)
-        except Exception:
-            data = []
-        for item in data if isinstance(data, list) else []:
+        except Exception as fout:
+            raise RuntimeError(f"VEP-annotatie mislukt voor batch {start // batch_size + 1}: {fout}") from fout
+        if not isinstance(data, list):
+            raise RuntimeError("VEP gaf geen geldige annotatielijst terug.")
+        for item in data:
             parts = str(item.get("input", "")).split()
             if len(parts) >= 5:
                 try:
@@ -1174,6 +1212,8 @@ def vep_annotaties(kandidaten):
                     out[key] = item
                 except Exception:
                     pass
+    if set(keys) - set(out):
+        raise RuntimeError(f"VEP-annotatie onvolledig: {len(set(keys) - set(out))} varianten missen annotatie.")
     return out
 
 
@@ -1464,7 +1504,10 @@ def toon_tool():
                                 kandidaten, niet_gevonden_genen, no_calls = scan_genregios(uploaded_vcf_gen, genen, flank=int(flank))
                                 annotaties = vep_annotaties(kandidaten)
                                 resultaten = bouw_gen_resultaten(kandidaten, annotaties)
-                            st.success("✅ Gen-analyse voltooid!")
+                            if niet_gevonden_genen:
+                                st.warning("Gen-analyse gedeeltelijk voltooid: niet alle genregio’s konden worden bepaald.")
+                            else:
+                                st.success("✅ Gen-analyse voltooid!")
                             c1, c2 = st.columns(2)
                             c1.metric("Relevante varianten", len(resultaten))
                             c2.metric("No-calls uitgesloten", no_calls)
@@ -1473,7 +1516,7 @@ def toon_tool():
                                 csv_tekst = gen_resultaten_naar_csv(resultaten)
                                 st.download_button("⬇️ Download gen-analyse als CSV", data=csv_tekst.encode("utf-8"), file_name="wgs_genanalyse_resultaten.csv", mime="text/csv")
                             else:
-                                st.info("Er zijn binnen de gekozen genen geen gecallde coding-, splice-, UTR- of regulatoire varianten gevonden die aan de selectie voldoen.")
+                                st.info("Er zijn binnen de succesvol opgehaalde genregio’s geen varianten gevonden die aan de selectie voldoen. Dit sluit andere varianten niet uit.")
                             if niet_gevonden_genen:
                                 st.warning("Voor deze genen kon geen GRCh37-genregio worden opgehaald: " + ", ".join(niet_gevonden_genen))
                             st.warning("Let op: een positie die niet als variantregel in dit VCF staat, wordt niet automatisch als homozygoot referentie geïnterpreteerd.")
